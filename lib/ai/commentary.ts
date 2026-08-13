@@ -1,10 +1,10 @@
-import Anthropic from '@anthropic-ai/sdk';
 import Decimal from 'decimal.js';
 import { formatValue } from '@/lib/money';
 import { resolveKpi, CONSOLIDATED_CODE, type SemanticSession } from '@/lib/semantic/resolve';
 import { key } from '@/lib/semantic/facts';
 import type { MonthKey } from '@/lib/semantic/periods';
 import type { Finding } from './goals';
+import { getChatProvider } from './provider';
 
 /**
  * The monthly close narrative.
@@ -23,16 +23,19 @@ import type { Finding } from './goals';
  *      the deterministic one. §11 Requirement 3 does not have a "usually" in it.
  *
  * That means the worst case here is plainer writing, never a wrong number. When
- * ANTHROPIC_API_KEY is absent the deterministic draft is what ships, and it is
+ * no model is configured the deterministic draft is what ships, and it is
  * written to be publishable on its own — Westport edits and signs either way.
  *
+ * The verification in rule 2 is also what makes a cheaper model safe here. The
+ * draft is checked against the fact pack whoever wrote it, so routing this
+ * through a free model changes how well the prose reads and cannot change
+ * whether the figures are right.
+ *
  * This module deliberately carries no `server-only` marker: the seed loader and
- * the overnight refresh both draft commentary outside a request, and the
- * Anthropic client is constructed inside the function rather than at import, so
- * nothing here runs on a key that is not present.
+ * the overnight refresh both draft commentary outside a request, and the client
+ * is constructed inside the function rather than at import, so nothing here
+ * runs on a key that is not present.
  */
-
-const MODEL = process.env.ANTHROPIC_MODEL_COMMENTARY ?? 'claude-opus-5';
 
 export interface CommentaryFact {
   label: string;
@@ -341,9 +344,23 @@ If the period is open, say so once, early, in plain words — the figures will s
 
 Write four to six short paragraphs of plain prose. No headings, no bullet lists, no bold. Name divisions and accounts specifically. Do not recommend actions; describe what happened. Do not restate the entire fact pack — choose what a CEO needs in ninety seconds.`;
 
+export interface CommentaryOptions {
+  /**
+   * Set false to skip the model and return the deterministic draft.
+   *
+   * The seed loader uses this. Seeding runs on a demo instance's first request,
+   * inside a serverless function with a hard duration limit, and a model call
+   * there is both slow enough to blow that budget and non-reproducible — which
+   * is the opposite of what a seed is for. The tie-out suite asserts against
+   * the seeded dataset, so it has to be the same every time.
+   */
+  useModel?: boolean;
+}
+
 export async function generateCommentary(
   session: SemanticSession,
   findings: Finding[] = [],
+  options: CommentaryOptions = {},
 ): Promise<Commentary> {
   const facts = [
     ...buildFactPack(session, findings),
@@ -358,14 +375,14 @@ export async function generateCommentary(
     periodState: session.periodIsClosed ? 'CLOSED' : 'OPEN',
   };
 
-  if (!process.env.ANTHROPIC_API_KEY) return fallback;
+  if (options.useModel === false) return fallback;
+
+  const provider = getChatProvider('commentary');
+  if (!provider) return fallback;
 
   try {
-    const client = new Anthropic();
-    const response = await client.messages.create({
-      model: MODEL,
-      max_tokens: 2000,
-      thinking: { type: 'adaptive' },
+    const response = await provider.complete({
+      maxTokens: 2000,
       system: SYSTEM_PROMPT,
       messages: [
         {
@@ -381,15 +398,11 @@ export async function generateCommentary(
       ],
     });
 
-    if (response.stop_reason === 'refusal') {
+    if (response.refusal) {
       return { ...fallback, rejectionReason: 'The model declined to draft this month’s commentary.' };
     }
 
-    const body = response.content
-      .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-      .map((block) => block.text)
-      .join('\n')
-      .trim();
+    const body = response.text;
 
     if (!body) return fallback;
 
