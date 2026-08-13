@@ -9,10 +9,10 @@
  */
 import 'server-only';
 import { cookies } from 'next/headers';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { SignJWT, jwtVerify } from 'jose';
-import { randomBytes } from 'node:crypto';
-import { getDb, isDemoMode } from '@/lib/db/client';
+import { createHash } from 'node:crypto';
+import { getDb, isDemoMode, type Database } from '@/lib/db/client';
 import { sessions, users, userDivisionAccess } from '@/lib/db/schema';
 
 const COOKIE_NAME = 'arg_session';
@@ -42,23 +42,39 @@ export interface SessionUser {
 const DEV_FALLBACK_SECRET = 'arg-development-only-secret-do-not-use-in-production';
 
 /**
- * A per-process key, used only by a demo instance with no secret configured.
+ * Signing key for a demo instance with no secret configured.
  *
- * Random rather than constant, so it is not a predictable signing key. Sessions
- * do not survive an instance recycling — which is the same thing already true of
- * a demo instance's data, so it is consistent rather than surprising. This never
- * applies to a real deployment: demo mode requires DATABASE_URL to be unset, and
- * a demo instance holds no real figures to protect.
+ * This was a per-process random key, and that quietly broke the app: demo mode
+ * runs serverless, so a deployment is several instances, each with its own
+ * process and therefore its own key. The instance that handled the sign-in was
+ * the only one that could verify the cookie it minted. The redirect straight
+ * after login usually landed back on that same warm instance — so Executive
+ * opened — and the next navigation went to a second instance, where
+ * `jwtVerify` threw and the user was bounced to /login mid-session.
+ *
+ * The key therefore has to be identical across every instance of a deployment
+ * and different between deployments, which is what a deployment identifier
+ * already is. It is not a secret, and it does not need to be: demo mode is
+ * in-memory seed data, and the seeded accounts and their shared password are
+ * published in this repository — there is no access to forge that signing in
+ * would not also grant. A real deployment never reaches this branch, because
+ * demo mode requires DATABASE_URL to be unset and AUTH_SECRET takes precedence.
  */
-let ephemeralSecret: Uint8Array | null = null;
+function demoSecret(): Uint8Array {
+  const deployment =
+    process.env.VERCEL_DEPLOYMENT_ID ??
+    process.env.VERCEL_GIT_COMMIT_SHA ??
+    process.env.VERCEL_URL ??
+    'local';
+  return new Uint8Array(
+    createHash('sha256').update(`arg-demo-session-key:${deployment}`).digest(),
+  );
+}
 
 function secret(): Uint8Array {
   const value = process.env.AUTH_SECRET;
   if (!value) {
-    if (isDemoMode()) {
-      ephemeralSecret ??= new Uint8Array(randomBytes(48));
-      return ephemeralSecret;
-    }
+    if (isDemoMode()) return demoSecret();
     if (process.env.NODE_ENV === 'production') {
       throw new Error(
         'AUTH_SECRET is not set. Generate one with `openssl rand -base64 48` and set it in the environment before deploying.',
@@ -69,14 +85,32 @@ function secret(): Uint8Array {
   return new TextEncoder().encode(value);
 }
 
+interface SessionClaims {
+  /** The `sessions` row backing this token, for server-side revocation. */
+  sid?: string;
+  uid?: string;
+  /**
+   * The signed-in address. Carried so a demo instance can identify the user
+   * without the id — see `findUser`.
+   */
+  email?: string;
+}
+
 export async function createSession(userId: string): Promise<void> {
   const db = await getDb();
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000);
 
+  const [account] = await db
+    .select({ email: users.email })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!account) throw new Error('failed to create session: no such user');
+
   const [row] = await db.insert(sessions).values({ userId, expiresAt }).returning();
   if (!row) throw new Error('failed to create session');
 
-  const token = await new SignJWT({ sid: row.id, uid: userId })
+  const token = await new SignJWT({ sid: row.id, uid: userId, email: account.email })
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime(expiresAt)
@@ -98,13 +132,42 @@ export async function destroySession(): Promise<void> {
   if (token) {
     try {
       const { payload } = await jwtVerify(token, secret());
-      const db = await getDb();
-      await db.delete(sessions).where(eq(sessions.id, payload.sid as string));
+      const { sid } = payload as unknown as SessionClaims;
+      if (sid) {
+        const db = await getDb();
+        await db.delete(sessions).where(eq(sessions.id, sid));
+      }
     } catch {
       // An unverifiable cookie is already useless; just clear it.
     }
   }
   store.delete(COOKIE_NAME);
+}
+
+/**
+ * Resolves the account a token refers to.
+ *
+ * By id first, which is what the token carries and what a real deployment
+ * always matches on. Email is the fallback, and it exists for demo mode: every
+ * instance seeds its own in-memory database, and the seed's user ids are
+ * generated per insert, so the id in a cookie names the right person only on
+ * the instance that issued it. Email is the seed's stable identity — it is
+ * uniquely indexed, and it is what the sign-in form matches on.
+ */
+async function findUser(db: Database, claims: SessionClaims) {
+  if (claims.uid) {
+    const [byId] = await db.select().from(users).where(eq(users.id, claims.uid)).limit(1);
+    if (byId) return byId;
+  }
+  if (claims.email) {
+    const [byEmail] = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = lower(${claims.email})`)
+      .limit(1);
+    if (byEmail) return byEmail;
+  }
+  return undefined;
 }
 
 /** Returns the signed-in user, or null. Never throws on a bad cookie. */
@@ -113,19 +176,40 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   const token = store.get(COOKIE_NAME)?.value;
   if (!token) return null;
 
-  let sid: string;
+  let claims: SessionClaims;
+  let expiresAt: number;
   try {
     const { payload } = await jwtVerify(token, secret());
-    sid = payload.sid as string;
+    claims = payload as unknown as SessionClaims;
+    // jwtVerify has already rejected an expired token; this is the same instant
+    // the cookie was minted with, and it is what stands in for the `sessions`
+    // row's expiry in demo mode.
+    expiresAt = (payload.exp ?? 0) * 1000;
   } catch {
     return null;
   }
 
   const db = await getDb();
-  const [session] = await db.select().from(sessions).where(eq(sessions.id, sid)).limit(1);
-  if (!session || session.expiresAt.getTime() < Date.now()) return null;
 
-  const [user] = await db.select().from(users).where(eq(users.id, session.userId)).limit(1);
+  // The `sessions` row is what makes a session revocable server-side, and a
+  // real deployment must have one. A demo instance cannot: the row lives in the
+  // in-memory database of whichever instance handled the sign-in, so requiring
+  // it here would reject a perfectly good cookie on every other instance — the
+  // rest of the bug this comment's sibling in `demoSecret` describes. The token
+  // carries its own expiry, and a demo instance has nothing to revoke.
+  if (!isDemoMode()) {
+    if (!claims.sid) return null;
+    const [session] = await db.select().from(sessions).where(eq(sessions.id, claims.sid)).limit(1);
+    if (!session || session.expiresAt.getTime() < Date.now()) return null;
+    // The row is the authority here, and only the row: dropping the email
+    // keeps the identity strictly the one the session was issued against,
+    // rather than whoever holds that address now.
+    claims = { uid: session.userId };
+  } else if (expiresAt < Date.now()) {
+    return null;
+  }
+
+  const user = await findUser(db, claims);
   if (!user || !user.isActive) return null;
 
   const access = await db

@@ -232,6 +232,15 @@ an instance starts is slow (it is applying migrations and loading the seed), and
 a write made in one request may not be visible to the next, because the next
 request may land on a different instance.
 
+Signing in is deliberately *not* one of those consequences. A demo deployment is
+several instances, each with its own database, so a session cannot depend on
+anything only one of them holds: the signing key is derived from the deployment
+rather than the process, and a demo session is identified by email rather than by
+the seeded row id, which differs per instance. Without that, signing in would
+work and the next navigation would bounce back to `/login` — the instance that
+minted the cookie being the only one able to read it. Setting `AUTH_SECRET` is
+still worthwhile: it survives redeployment, so a session outlives a new build.
+
 ### Real path — a provisioned database
 
 | Variable | Value |
@@ -273,6 +282,13 @@ Almost always one of three things, in this order of likelihood:
    directory.
 
 The build logs will not distinguish these; the runtime logs will.
+
+`relation "users" does not exist` in the runtime logs means none of the three: it
+means an instance is serving an embedded database that was never migrated. That
+was a cold-start race in `getDb` — several concurrent callers each opening their
+own PGlite instance when only one of them gets migrated — and it is fixed and
+covered by `tests/db-client.spec.ts`. If it reappears, that test is where to
+start.
 
 ---
 

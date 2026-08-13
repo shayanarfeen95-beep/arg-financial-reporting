@@ -21,9 +21,15 @@ export type Database = PgliteDatabase<typeof schema> | PostgresJsDatabase<typeof
  * every reload would open a second PGlite instance on the same data directory.
  */
 const globalForDb = globalThis as unknown as {
-  __argDb?: Database;
+  /**
+   * Held as a promise, not a value. The database is only usable once it has
+   * been created *and* brought up to schema, and callers race: a cold start
+   * serves the page request and the router's prefetches at the same time. A
+   * promise is what makes "somebody is already doing this, wait for them"
+   * expressible — see `getDb`.
+   */
+  __argDb?: Promise<Database>;
   __argDbClose?: () => Promise<void>;
-  __argBootstrap?: Promise<void>;
 };
 
 export const DATA_DIR = process.env.PGLITE_DATA_DIR ?? '.pgdata';
@@ -117,21 +123,12 @@ async function bootstrapEmbedded(db: Database, seed: boolean): Promise<void> {
   await seedDatabase(db, { quiet: true });
 }
 
-export async function getDb(): Promise<Database> {
-  if (!globalForDb.__argDb) {
-    const db = await create();
-
+/** Creates the database and brings it up to schema. Runs exactly once. */
+async function open(): Promise<Database> {
+  const db = await create();
+  try {
     if (!process.env.DATABASE_URL) {
-      // Held as a promise rather than a boolean: concurrent requests during a
-      // cold start must await the same bootstrap, not race to run four of them
-      // against the same database.
-      globalForDb.__argBootstrap ??= bootstrapEmbedded(db, isDemoMode()).catch((error) => {
-        // A failed bootstrap must not be cached as done — the next request
-        // should retry rather than serve an empty warehouse as if it were real.
-        globalForDb.__argBootstrap = undefined;
-        throw error;
-      });
-      await globalForDb.__argBootstrap;
+      await bootstrapEmbedded(db, isDemoMode());
     } else {
       // A real database brings itself up to schema on first use. An operator
       // pointing at an empty Neon database should get a working app, not
@@ -140,9 +137,33 @@ export async function getDb(): Promise<Database> {
       const { ensureSchema } = await import('./bootstrap');
       await ensureSchema(db);
     }
-
-    globalForDb.__argDb = db;
+  } catch (error) {
+    // Don't leave the half-open database behind for the retry to trip over.
+    await globalForDb.__argDbClose?.().catch(() => {});
+    globalForDb.__argDbClose = undefined;
+    throw error;
   }
+  return db;
+}
+
+export async function getDb(): Promise<Database> {
+  // Everything — creating the instance as well as migrating and seeding it —
+  // has to sit inside the memoised promise. Awaiting the creation first and
+  // memoising only the bootstrap looks equivalent and is not: concurrent
+  // callers each get past the `if` and each call `create()`, so a cold start
+  // opens one PGlite instance per in-flight request. Only the first one is
+  // ever migrated; the rest await *that* bootstrap, then overwrite the
+  // singleton with their own empty database. The winner is whichever finished
+  // last, and the app then fails with `relation "users" does not exist` —
+  // which reads as a broken deployment and is actually this race. A cold start
+  // reliably has several requests in flight, because the router prefetches the
+  // sidebar's links alongside the page it is rendering.
+  globalForDb.__argDb ??= open().catch((error) => {
+    // A failed bootstrap must not be cached as done — the next request should
+    // retry rather than serve an empty warehouse as if it were real.
+    globalForDb.__argDb = undefined;
+    throw error;
+  });
   return globalForDb.__argDb;
 }
 
