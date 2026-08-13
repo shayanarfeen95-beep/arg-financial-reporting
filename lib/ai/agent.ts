@@ -1,23 +1,28 @@
 import 'server-only';
-import Anthropic from '@anthropic-ai/sdk';
 import { getDb } from '@/lib/db/client';
 import * as t from '@/lib/db/schema';
 import type { SessionUser } from '@/lib/auth/session';
 import type { SemanticSession } from '@/lib/semantic/resolve';
 import { AGENT_TOOLS, toolByName, type ToolContext } from './tools';
 import { buildSystemPrompt, type PageContext } from './prompt';
+import {
+  getChatProvider,
+  isModelConfigured,
+  MODEL_NOT_CONFIGURED,
+  type ChatMessage,
+} from './provider';
 import type { ChartCardProps } from '@/components/charts/chart-card';
 
 /**
  * The agent loop.
  *
- * A manual tool-use loop rather than the SDK's tool runner: every tool call is
+ * A manual tool-use loop rather than any SDK's tool runner: every tool call is
  * authorised and logged against the caller's entitlements before it runs, and
  * the loop needs the per-request semantic session in scope. Owning the loop
- * keeps that check in one place.
+ * keeps that check in one place — and keeps it identical whichever model is
+ * answering, since the loop talks to `provider.ts` rather than to a vendor.
  */
 
-const MODEL = process.env.ANTHROPIC_MODEL_INTERACTIVE ?? 'claude-opus-5';
 const MAX_ITERATIONS = 8;
 
 export interface AgentTurnInput {
@@ -48,21 +53,20 @@ export interface AgentTurnResult {
 
 export class AgentNotConfiguredError extends Error {
   constructor() {
-    super(
-      'The assistant is not configured: ANTHROPIC_API_KEY is not set. Every dashboard still works — only the conversational layer is unavailable.',
-    );
+    super(MODEL_NOT_CONFIGURED);
     this.name = 'AgentNotConfiguredError';
   }
 }
 
 export function isAgentConfigured(): boolean {
-  return Boolean(process.env.ANTHROPIC_API_KEY);
+  return isModelConfigured();
 }
 
 export async function runAgentTurn(input: AgentTurnInput): Promise<AgentTurnResult> {
-  if (!isAgentConfigured()) throw new AgentNotConfiguredError();
+  const provider = getChatProvider('interactive');
+  if (!provider) throw new AgentNotConfiguredError();
 
-  const client = new Anthropic();
+  const MODEL = provider.model;
   const db = await getDb();
   const started = Date.now();
 
@@ -76,10 +80,10 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<AgentTurnResu
   const tools = AGENT_TOOLS.map((tool) => ({
     name: tool.name,
     description: tool.description,
-    input_schema: tool.input_schema as Anthropic.Tool.InputSchema,
+    parameters: tool.input_schema as Record<string, unknown>,
   }));
 
-  const messages: Anthropic.MessageParam[] = input.messages.map((message) => ({
+  const messages: ChatMessage[] = input.messages.map((message) => ({
     role: message.role,
     content: message.content,
   }));
@@ -90,45 +94,32 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<AgentTurnResu
   let pendingAction: AgentTurnResult['pendingAction'];
 
   for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
-    const response = await client.messages.create({
-      model: MODEL,
-      max_tokens: 8000,
+    const response = await provider.complete({
       system: buildSystemPrompt(input.user, input.session, input.pageContext),
-      tools,
       messages,
+      tools,
+      maxTokens: 8000,
     });
 
     // Safety classifiers can decline a request outright. That arrives as a
-    // successful response with an empty or partial body, so check the stop
-    // reason before reading content.
-    if (response.stop_reason === 'refusal') {
-      const detail = response.stop_details;
-      await logTurn(db, input, 'assistant', 'Declined by safety classifier', true, Date.now() - started);
+    // successful response with an empty or partial body, so check for the
+    // refusal before reading content.
+    if (response.refusal) {
+      await logTurn(db, input, 'assistant', 'Declined by safety classifier', true, Date.now() - started, [], MODEL);
       return {
         content:
           'I was unable to answer that. If it was a routine question about ARG’s figures, rephrasing it usually helps; otherwise the dashboards have the same numbers.',
         citations: [],
         activity,
         isRefusal: true,
-        ...(detail ? {} : {}),
       };
     }
 
-    const toolUses = response.content.filter(
-      (block): block is Anthropic.ToolUseBlock => block.type === 'tool_use',
-    );
-
-    if (toolUses.length === 0) {
-      const text = response.content
-        .filter((block): block is Anthropic.TextBlock => block.type === 'text')
-        .map((block) => block.text)
-        .join('\n')
-        .trim();
-
-      await logTurn(db, input, 'assistant', text, false, Date.now() - started, citations);
+    if (response.toolCalls.length === 0) {
+      await logTurn(db, input, 'assistant', response.text, false, Date.now() - started, citations, response.model);
 
       return {
-        content: text || 'I could not produce an answer for that.',
+        content: response.text || 'I could not produce an answer for that.',
         citations,
         activity,
         view,
@@ -136,29 +127,27 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<AgentTurnResu
       };
     }
 
-    messages.push({ role: 'assistant', content: response.content });
+    messages.push({
+      role: 'assistant',
+      content: response.text,
+      toolCalls: response.toolCalls,
+    });
 
-    // All tool results go back in a single user message — splitting them
-    // trains the model out of parallel calls.
-    const toolResults: Anthropic.ToolResultBlockParam[] = [];
-
-    for (const toolUse of toolUses) {
-      const tool = toolByName(toolUse.name);
+    for (const toolCall of response.toolCalls) {
+      const tool = toolByName(toolCall.name);
       if (!tool) {
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: toolUse.id,
-          content: `No such tool: ${toolUse.name}`,
-          is_error: true,
+        messages.push({
+          role: 'tool',
+          toolCallId: toolCall.id,
+          toolName: toolCall.name,
+          content: `No such tool: ${toolCall.name}`,
+          isError: true,
         });
         continue;
       }
 
       try {
-        const outcome = await tool.run(
-          (toolUse.input ?? {}) as Record<string, unknown>,
-          context,
-        );
+        const outcome = await tool.run(toolCall.input, context);
 
         if (outcome.activity) activity.push({ tool: tool.name, summary: outcome.activity });
         if (outcome.view) view = outcome.view;
@@ -170,27 +159,27 @@ export async function runAgentTurn(input: AgentTurnInput): Promise<AgentTurnResu
           userId: input.user.id,
           role: 'tool',
           toolName: tool.name,
-          toolInput: (toolUse.input ?? {}) as object,
+          toolInput: toolCall.input as object,
           toolOutput: outcome.result as object,
-          model: MODEL,
+          model: response.model,
         });
 
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: toolUse.id,
+        messages.push({
+          role: 'tool',
+          toolCallId: toolCall.id,
+          toolName: tool.name,
           content: JSON.stringify(outcome.result),
         });
       } catch (error) {
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: toolUse.id,
+        messages.push({
+          role: 'tool',
+          toolCallId: toolCall.id,
+          toolName: tool.name,
           content: `The tool failed: ${error instanceof Error ? error.message : 'unknown error'}. Do not guess the figure — tell the user it could not be retrieved.`,
-          is_error: true,
+          isError: true,
         });
       }
     }
-
-    messages.push({ role: 'user', content: toolResults });
   }
 
   return {
@@ -211,6 +200,7 @@ async function logTurn(
   wasRefusal: boolean,
   latencyMs: number,
   citations: AgentCitation[] = [],
+  model = 'unknown',
 ): Promise<void> {
   // §11 Requirement 6: every question and answer is logged. Westport reviews
   // this during the audit pass, and the refusals are the most useful rows.
@@ -221,7 +211,7 @@ async function logTurn(
     content,
     wasRefusal,
     citations: citations.length ? (citations as unknown as object) : null,
-    model: MODEL,
+    model,
     latencyMs,
   });
 }

@@ -5,6 +5,7 @@ import { getDb } from '@/lib/db/client';
 import * as t from '@/lib/db/schema';
 import { openSemanticSession } from '@/lib/semantic/resolve';
 import { runAgentTurn, isAgentConfigured, AgentNotConfiguredError } from '@/lib/ai/agent';
+import { MODEL_NOT_CONFIGURED } from '@/lib/ai/provider';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
@@ -28,11 +29,7 @@ export async function POST(request: Request) {
   }
 
   if (!isAgentConfigured()) {
-    return NextResponse.json({
-      ok: false,
-      error:
-        'The assistant is not configured — ANTHROPIC_API_KEY is not set in this environment. Every dashboard and export still works; only the conversational layer is unavailable.',
-    });
+    return NextResponse.json({ ok: false, error: MODEL_NOT_CONFIGURED });
   }
 
   let body: RequestBody;

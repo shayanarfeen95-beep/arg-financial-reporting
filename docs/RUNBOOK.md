@@ -139,8 +139,44 @@ estimating. Check whether the figure genuinely exists for that period and
 division — an unavailable metric returns a typed reason, and the assistant will
 repeat that reason rather than guessing.
 
-**If `ANTHROPIC_API_KEY` is unset:** every dashboard, export and control still
-works. Only the conversational layer is unavailable, and it says so.
+**If no model key is set:** every dashboard, export and control still works.
+Only the conversational layer is unavailable, and it says so.
+
+### Which model answers
+
+Two providers, one interface (`lib/ai/provider.ts`). `OPENROUTER_API_KEY` wins
+when both are set — a deployment that configured OpenRouter meant to route
+through it, and silently preferring the other key would be a surprising bill.
+
+| Variable | Effect |
+|---|---|
+| `OPENROUTER_API_KEY` | Routes through OpenRouter. Get one at https://openrouter.ai/keys |
+| `OPENROUTER_MODEL` | Model to try first. Default `google/gemma-4-26b-a4b-it:free` |
+| `OPENROUTER_MODEL_FALLBACKS` | Comma-separated, tried in order when a model is busy |
+| `ANTHROPIC_API_KEY` | Used only when `OPENROUTER_API_KEY` is absent |
+
+The default model is free. Two things about the free tier are worth knowing
+before changing it:
+
+- **Tool support is not universal.** The agent answers by calling tools; a model
+  without them produces confident prose and no figures. Filter for it at
+  https://openrouter.ai/models?supported_parameters=tools
+- **Capacity is shared**, so a model that answers now can return 429 in a
+  minute. That is why the fallback list exists — the request walks it rather
+  than reporting the assistant as unavailable the first time a pool is busy.
+
+A cheaper model does not loosen any guarantee. Entitlements are enforced when
+facts are loaded, so a model cannot reach a division the asking user cannot;
+commentary is verified token by token against the fact pack, so an invented
+figure is rejected in favour of the deterministic draft. Both are covered by
+live tests — run them deliberately, since they cost a call:
+
+```bash
+OPENROUTER_API_KEY=... npx vitest run tests/provider-live.spec.ts tests/provider-live-scope.spec.ts
+```
+
+They skip themselves when no key is present, so CI and a fresh clone are
+unaffected.
 
 ---
 
@@ -167,7 +203,9 @@ Nothing is required to run locally. In production:
 - `DATABASE_URL` — Neon connection string. Without it the app uses PGlite.
 - `AUTH_SECRET` — **required in production**; the app refuses to start without
   it. Development falls back to a fixed value.
-- `ANTHROPIC_API_KEY` — enables the assistant. Everything else works without it.
+- `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY` — enables the assistant. Everything
+  else works without either. OpenRouter wins when both are set; see “Which model
+  answers” above.
 - `QBO_*`, `HUBSPOT_*`, `GOOGLE_SHEETS_*` — connector credentials. Each connector
   reports its own configured/not-configured state in Admin, and an unconfigured
   connector refuses to pretend it pulled anything.
@@ -232,13 +270,22 @@ an instance starts is slow (it is applying migrations and loading the seed), and
 a write made in one request may not be visible to the next, because the next
 request may land on a different instance.
 
+Signing in is deliberately *not* one of those consequences. A demo deployment is
+several instances, each with its own database, so a session cannot depend on
+anything only one of them holds: the signing key is derived from the deployment
+rather than the process, and a demo session is identified by email rather than by
+the seeded row id, which differs per instance. Without that, signing in would
+work and the next navigation would bounce back to `/login` — the instance that
+minted the cookie being the only one able to read it. Setting `AUTH_SECRET` is
+still worthwhile: it survives redeployment, so a session outlives a new build.
+
 ### Real path — a provisioned database
 
 | Variable | Value |
 |---|---|
 | `AUTH_SECRET` | output of `openssl rand -base64 48` |
 | `DATABASE_URL` | the Neon connection string |
-| `ANTHROPIC_API_KEY` | optional — enables the assistant; everything else works without it |
+| `OPENROUTER_API_KEY` | optional — enables the assistant on a free model; everything else works without it |
 
 Do **not** set `DEMO_MODE`. `DATABASE_URL` takes precedence over it anyway, so a
 real deployment cannot end up seeded by accident, but leaving it unset keeps the
@@ -273,6 +320,13 @@ Almost always one of three things, in this order of likelihood:
    directory.
 
 The build logs will not distinguish these; the runtime logs will.
+
+`relation "users" does not exist` in the runtime logs means none of the three: it
+means an instance is serving an embedded database that was never migrated. That
+was a cold-start race in `getDb` — several concurrent callers each opening their
+own PGlite instance when only one of them gets migrated — and it is fixed and
+covered by `tests/db-client.spec.ts`. If it reappears, that test is where to
+start.
 
 ---
 

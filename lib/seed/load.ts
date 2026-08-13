@@ -484,7 +484,11 @@ export async function seedDatabase(db: Database, options: SeedOptions = {}): Pro
         divisionCodes: [],
       }, LAST_CLOSED_MONTH);
 
-      const commentary = await generateCommentary(session, findings);
+      // Deterministic draft only. Seeding runs on a demo instance's first
+      // request, and a model round-trip there is slow enough to exhaust the
+      // function's duration budget before a page has rendered. Westport redrafts
+      // from the Executive page whenever they want the written version.
+      const commentary = await generateCommentary(session, findings, { useModel: false });
       await db.insert(t.monthlyCommentary).values({
         periodMonth: LAST_CLOSED_MONTH,
         draft: commentary.body,
